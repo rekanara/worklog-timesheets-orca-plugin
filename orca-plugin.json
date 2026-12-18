@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "worklog",
   "name": "Worklog: Timesheets",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Timesheet and work log written by your coding agents: what was done each day, per project and area, collected automatically from agent notes and Git commits. Monthly report export as Markdown or CSV for clients or your manager.",
   "icon": "assets/icon.png",
   "cover": {
