@@ -80,6 +80,10 @@
       details.setup p { color: var(--muted); font-size: 12px; margin: 8px 0; }
       details.setup code { font-family: var(--mono); font-size: 11.5px; color: var(--fg); }
       details.setup textarea { font: 11px/1.45 var(--mono); min-height: 150px; color: var(--muted); }
+      .confirm { position: fixed; inset: 0; z-index: 100; display: flex; align-items: flex-start; justify-content: center; padding: 12px; background: rgba(0, 0, 0, 0.3); }
+      .confirm > div { width: 100%; max-width: 320px; padding: 10px; border-radius: 6px; background: var(--orca-background, Canvas); color: var(--orca-foreground, CanvasText); border: 1px solid color-mix(in srgb, currentColor 25%, transparent); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); }
+      .confirm p { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .confirm > div > div { display: flex; justify-content: flex-end; gap: 6px; }
     </style>
   </head>
   <body>
@@ -156,6 +160,34 @@
     </details>
 
     <script>
+      // window.confirm() is ignored in Orca's sandboxed panel (it returns false), so ask in the panel.
+      function confirm(text, ok = 'OK', cancel = 'Cancel') {
+        return new Promise((resolve) => {
+          const overlay = document.createElement('div')
+          overlay.className = 'confirm'
+          const box = document.createElement('div')
+          box.setAttribute('role', 'alertdialog')
+          const msg = document.createElement('p')
+          msg.textContent = text
+          const no = document.createElement('button')
+          no.textContent = cancel
+          const yes = document.createElement('button')
+          yes.className = 'primary'
+          yes.textContent = ok
+          const btns = document.createElement('div')
+          btns.append(no, yes)
+          box.append(msg, btns)
+          overlay.append(box)
+          const done = (v) => { overlay.remove(); document.removeEventListener('keydown', onKey, true); resolve(v) }
+          const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); done(false) } }
+          no.onclick = () => done(false)
+          yes.onclick = () => done(true)
+          overlay.onmousedown = (e) => { if (e.target === overlay) done(false) }
+          document.addEventListener('keydown', onKey, true)
+          document.body.append(overlay)
+          yes.focus()
+        })
+      }
       'use strict'
       // Never redeclare `orca` here: window.orca is a non-configurable global, and a top-level
       // `const orca` throws a SyntaxError that stops the whole script (blank panel).
@@ -452,7 +484,7 @@
       $('showCommits').addEventListener('change', () => { showCommits = $('showCommits').checked; render(); refreshReport() })
       $('fCancel').addEventListener('click', closeEdit)
       $('fDelete').addEventListener('click', async () => {
-        if (!confirm(s().confirmDel)) return
+        if (!(await confirm(s().confirmDel, s().del, s().cancel))) return
         try { await ask('worklog.delete', { id: editing, month: current }); closeEdit() } catch {}
       })
       $('form').addEventListener('submit', async (ev) => {
