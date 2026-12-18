@@ -57,6 +57,9 @@ orca plugin logs local.worklog
   doesn't. Either raise `engines.orca` or guard the call with `orca.host.has('<method>')`.
 - **Stored data stays readable.** Entries live under `entries:YYYY-MM`, the rest under `meta`.
   A new field must be optional, and older entries without it must keep working.
+- **No stored value may pass 256 KiB.** Orca refuses it (`value exceeds 262144 bytes`) and every
+  save fails from then on. A month is split by `splitParts()` into `entries:YYYY-MM`,
+  `entries:YYYY-MM:1`, …; anything else that grows (like `meta.seenCommits`) needs a cap.
 
 ## Branches and commits
 

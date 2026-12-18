@@ -62,6 +62,27 @@ export function cleanEntry(x) {
     ...(x.hidden === true ? { hidden: true } : {})
   }
 }
+// Orca refuses a stored value over 256 KiB, and a busy month of commits passes that. Each month is
+// split into parts of at most PART_BYTES, written under entries:YYYY-MM, entries:YYYY-MM:1, …
+const PART_BYTES = 200 * 1024
+const MAX_PARTS = 100
+const MAX_SEEN_COMMITS = 2000 // ~90 KB of hashes in meta
+export function splitParts(list) {
+  const parts = [[]]
+  let size = 2
+  for (const e of list) {
+    const n = Buffer.byteLength(JSON.stringify(e)) + 1
+    if (size + n > PART_BYTES && parts[parts.length - 1].length) {
+      parts.push([])
+      size = 2
+    }
+    parts[parts.length - 1].push(e)
+    size += n
+  }
+  return parts
+}
+const partKey = (key, i) => (i ? `entries:${key}:${i}` : `entries:${key}`)
+
 const BACKUP_FORMAT = 'worklog-backup'
 const MAX_BACKUP_CHARS = 50 * 1024 * 1024
 
@@ -166,6 +187,7 @@ async function gitCommonDir(wsPath) {
 
 export default function activate(orca) {
   const months = new Map() // 'YYYY-MM' -> entries[]
+  const partCount = new Map() // 'YYYY-MM' -> how many storage parts it used when last read or written
   let meta = null // { seenCommits: string[], commitsSince: { [repo]: ms } }
   const excluded = new Set()
   let lastCommitScan = 0
@@ -187,14 +209,25 @@ export default function activate(orca) {
     return /^(id|ms|in)\b/.test(loc) ? 'id' : 'en'
   }
 
+  // A month is stored as one or more parts: entries:YYYY-MM, entries:YYYY-MM:1, … (see splitParts).
+  // Reading stops at the first missing or empty part, and drops repeated ids, which only appear
+  // when a save was cut off halfway.
   async function month(key) {
     if (!months.has(key)) {
-      let list = []
-      try {
-        const { value } = await call('storage.get', { key: `entries:${key}` })
-        if (Array.isArray(value)) list = value
-      } catch {}
+      const list = []
+      const ids = new Set()
+      let found = 1
+      for (let i = 0; i < MAX_PARTS; i++) {
+        let value
+        try {
+          value = (await call('storage.get', { key: partKey(key, i) })).value
+        } catch {}
+        if (!Array.isArray(value) || (i > 0 && !value.length)) break
+        for (const e of value) if (e && !ids.has(e.id)) { ids.add(e.id); list.push(e) }
+        found = i + 1
+      }
       months.set(key, list)
+      partCount.set(key, found)
     }
     return months.get(key)
   }
@@ -225,10 +258,18 @@ export default function activate(orca) {
   // can keep note files on disk and report the error; the queue itself keeps going.
   function persist(keys) {
     const run = saving.then(async () => {
-      for (const k of keys) await call('storage.set', { key: `entries:${k}`, value: months.get(k) })
+      for (const k of keys) {
+        const parts = splitParts(months.get(k))
+        // Last part first and the first part last: if a save stops halfway, the old first part
+        // still holds everything it held before, and the repeated ids are dropped on reading.
+        for (let i = parts.length - 1; i >= 0; i--) await call('storage.set', { key: partKey(k, i), value: parts[i] })
+        for (let i = parts.length; i < (partCount.get(k) ?? 1); i++) await call('storage.set', { key: partKey(k, i), value: [] })
+        partCount.set(k, parts.length)
+      }
       const m = await getMeta()
       for (const k of keys) if (!m.months.includes(k)) m.months.push(k)
-      m.seenCommits = m.seenCommits.slice(-6000)
+      // ponytail: only the newest hashes are kept; they guard the 1-hour overlap between scans.
+      m.seenCommits = m.seenCommits.slice(-MAX_SEEN_COMMITS)
       await call('storage.set', { key: 'meta', value: m })
     })
     saving = run.catch((e) => orca.log(`save failed: ${e.message}`))

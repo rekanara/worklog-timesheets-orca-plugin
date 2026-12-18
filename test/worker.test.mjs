@@ -20,6 +20,12 @@ test('area guessing', () => {
   assert.equal(areaFromPaths(['lib/features/checkout/a.dart', 'lib/features/checkout/b.dart', 'src/auth/x.ts']), 'checkout')
 })
 
+const STORAGE_LIMIT = 262144
+
+// The worker's scan timer must not keep the test process alive when a test fails before dispose().
+const realSetInterval = globalThis.setInterval
+globalThis.setInterval = (...args) => realSetInterval(...args).unref()
+
 // Minimal fake of the Orca host: storage in a Map, one local workspace.
 function fakeOrca(store, wsPath, wsProjectId = 'p1') {
   const handlers = {}
@@ -34,7 +40,13 @@ function fakeOrca(store, wsPath, wsProjectId = 'p1') {
         if (method === 'workspace.list') return { workspaces: [{ hostId: 'local', path: wsPath, projectId: wsProjectId, name: 'ws' }] }
         if (method === 'project.list') return { projects: [{ id: 'p1', name: 'Shop' }, { id: 'p2', name: 'Klinik' }] }
         if (method === 'storage.get') return { value: store.get(p.key) }
-        if (method === 'storage.set') { if (state.failSave) throw new Error('disk full'); store.set(p.key, structuredClone(p.value)); return {} }
+        if (method === 'storage.set') {
+          if (state.failSave) throw new Error('disk full')
+          // Orca refuses any single value over 256 KiB.
+          if (Buffer.byteLength(JSON.stringify(p.value)) > STORAGE_LIMIT) throw new Error(`value exceeds ${STORAGE_LIMIT} bytes`)
+          store.set(p.key, structuredClone(p.value))
+          return {}
+        }
         return {}
       }
     }
@@ -228,4 +240,50 @@ test('cleanEntry drops junk and keeps known fields only', () => {
   assert.equal(c.hours, null)
   assert.deepEqual(c.details, ['a'])
   assert.equal('evil' in c, false)
+})
+
+test('a busy month is split across keys, so no stored value passes the 256 KiB limit', async () => {
+  const ws = await mkdtemp(path.join(tmpdir(), 'worklog-'))
+  const store = new Map()
+  const big = Array.from({ length: 1500 }, (_, i) => ({
+    id: `c${i}`, date: '2026-12-10', at: i, source: 'commit', hash: i.toString(16).padStart(10, '0'),
+    repo: '/Users/someone/Documents/Dev/clients/acme/very-long-repository-name', projectId: 'p1', projectName: 'Shop',
+    area: 'checkout', text: `fix(checkout): handle rounding of discount codes in cart totals, case ${i}`, details: []
+  }))
+  let { orca, handlers } = fakeOrca(store, ws)
+  let w = activate(orca)
+  await settle()
+  const r = await handlers['worklog.restore']({ text: JSON.stringify({ format: 'worklog-backup', months: { '2026-12': big } }) })
+  assert.equal(r.added, 1500)
+  for (const [k, v] of store) assert.ok(Buffer.byteLength(JSON.stringify(v)) <= STORAGE_LIMIT, `${k} too large`)
+  assert.ok(store.has('entries:2026-12:1'), 'month spilled into a second key')
+  await handlers['worklog.add']({ date: '2026-12-11', text: 'One more note' }) // the case that used to fail
+  w.dispose()
+
+  // A fresh worker reads every part back.
+  ;({ orca, handlers } = fakeOrca(store, ws))
+  w = activate(orca)
+  await settle()
+  assert.equal((await handlers['worklog.month']({ month: '2026-12' })).entries.length, 1501)
+
+  // Shrinking clears the parts no longer needed, so they are not read back.
+  for (const e of big.slice(0, 1400)) await handlers['worklog.delete']({ id: e.id, month: '2026-12' })
+  w.dispose()
+  ;({ orca, handlers } = fakeOrca(store, ws))
+  w = activate(orca)
+  await settle()
+  assert.equal((await handlers['worklog.month']({ month: '2026-12' })).entries.length, 101)
+  w.dispose()
+})
+
+test('meta stays under the limit even with many commits seen', async () => {
+  const ws = await mkdtemp(path.join(tmpdir(), 'worklog-'))
+  const store = new Map()
+  const { orca, handlers } = fakeOrca(store, ws)
+  const w = activate(orca)
+  await settle()
+  const seenCommits = Array.from({ length: 10000 }, (_, i) => i.toString(16).padStart(40, 'a'))
+  await handlers['worklog.restore']({ text: JSON.stringify({ format: 'worklog-backup', months: {}, seenCommits }) })
+  assert.ok(Buffer.byteLength(JSON.stringify(store.get('meta'))) <= STORAGE_LIMIT)
+  w.dispose()
 })
